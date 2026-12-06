@@ -1,8 +1,8 @@
-name: Build EXE and DEB
+name: Build AnonyPET (EXE and DEB)
 
-# Builds dicom_folder_converter.py into:
-#   - Windows: DicomFolderConverter.exe            (single file, dcm2niix bundled)
-#   - Linux:   dicom-folder-converter_<ver>_amd64.deb (dcm2niix bundled)
+# Builds AnonyPET (dicom_folder_converter.py) into:
+#   - Windows: AnonyPET.exe                 (single file, dcm2niix bundled)
+#   - Linux:   anonypet_<ver>_amd64.deb     (dcm2niix bundled)
 # on every push. Pushing a tag "vX.Y.Z" also publishes a GitHub Release.
 
 on:
@@ -40,15 +40,15 @@ jobs:
       - name: Build EXE
         run: >
           pyinstaller --noconfirm --onefile --windowed
-          --name DicomFolderConverter
+          --name AnonyPET
           --add-binary "dcm2niix.exe;."
           --collect-submodules pydicom
           ${{ env.APP_SCRIPT }}
 
       - uses: actions/upload-artifact@v4
         with:
-          name: DicomFolderConverter-windows
-          path: dist/DicomFolderConverter.exe
+          name: AnonyPET-windows
+          path: dist/AnonyPET.exe
           if-no-files-found: error
 
   linux-deb:
@@ -77,13 +77,13 @@ jobs:
       - name: Build binary
         run: >
           pyinstaller --noconfirm --onefile --windowed
-          --name dicom-folder-converter
+          --name anonypet
           --add-binary "dcm2niix:."
           --collect-submodules pydicom
           ${{ env.APP_SCRIPT }}
 
       - name: Smoke test
-        run: ./dist/dicom-folder-converter --check-deps
+        run: ./dist/anonypet --check-deps
 
       - name: Compute version
         id: ver
@@ -97,14 +97,15 @@ jobs:
 
       - name: Build .deb
         run: |
-          APP=dicom-folder-converter
+          APP=anonypet
           VER=${{ steps.ver.outputs.version }}
           PKG="${APP}_${VER}_amd64"
           mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications"
           install -m 0755 "dist/${APP}" "$PKG/usr/bin/${APP}"
           cat > "$PKG/usr/share/applications/${APP}.desktop" <<EOF
           [Desktop Entry]
-          Name=DICOM PET/CT Folder Converter
+          Name=AnonyPET
+          GenericName=DICOM PET/CT Folder Converter
           Comment=Convert DICOM PET/CT folders to a NIfTI database
           Exec=/usr/bin/${APP}
           Icon=applications-science
@@ -120,7 +121,7 @@ jobs:
           Architecture: amd64
           Recommends: zenity
           Maintainer: ${{ github.repository_owner }} <noreply@github.com>
-          Description: DICOM PET/CT folder to NIfTI database converter
+          Description: AnonyPET - DICOM PET/CT folder to NIfTI database converter
            Converts DICOM PET/CT folders (series detected by the Modality tag)
            to CT/PET/SUV NIfTI files with a metadata.csv database.
            dcm2niix is bundled.
@@ -130,7 +131,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dicom-folder-converter-deb
+          name: anonypet-deb
           path: "*.deb"
           if-no-files-found: error
 

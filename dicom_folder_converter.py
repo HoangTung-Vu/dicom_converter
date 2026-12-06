@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DICOM PET/CT folder → NIfTI database converter.
+AnonyPET — DICOM PET/CT folder → NIfTI database converter.
 
 Input layout
 ------------
@@ -18,12 +18,12 @@ Output layout ("database")
     <output>/
         metadata.csv
         0001/                          integer patient ID (PID)
-            202611104821/              {PET acquisition date YYYYMMDD}{4 random digits}
-                0001_202611104821_CT.nii.gz
-                0001_202611104821_PET.nii.gz
-                0001_202611104821_SUV.nii.gz
+            202611100482137/           {PET acquisition date YYYYMMDD}{7 random digits}
+                0001_202611100482137_CT.nii.gz
+                0001_202611100482137_PET.nii.gz
+                0001_202611100482137_SUV.nii.gz
 
-The exam ID is "{PID}_{date}{rand}", e.g. 0001_202611104821.
+The exam ID is "{PID}_{date}{rand}", e.g. 0001_202611100482137.
 
 metadata.csv has one row per exam. Key columns come first (ID, origin
 folder, PET acquisition date/time, injected dose, patient weight, ...),
@@ -37,6 +37,9 @@ Modes
 Both write into the chosen output folder: if it already has metadata.csv,
 new exams are appended to it (a patient already present, matched on DICOM
 PatientID, keeps the same PID); otherwise a new database is created.
+An exam is identified by PID + PET scan date-time (PET_ScanDateTime in
+metadata.csv): if that pair is already in the database the DICOM folder is
+skipped, so no new exam sub-folder is created for it.
 
 The input DICOM files are only read, never modified.
 
@@ -80,7 +83,7 @@ except ImportError:
 
 
 METADATA_NAME = "metadata.csv"
-RAND_DIGITS = 4
+RAND_DIGITS = 7
 
 # Columns placed first in metadata.csv, in this order.
 KEY_COLUMNS = [
@@ -566,9 +569,15 @@ def _patient_key(row):
     return None
 
 
-def _exam_key(row):
+def _exam_key(pid, row):
+    """Identity of an exam in the database: same patient (PID) + same PET scan
+    date-time (PET_ScanDateTime). Falls back to the PET SeriesInstanceUID only
+    when the scan date-time is unknown."""
+    sdt = (row.get("PET_ScanDateTime") or "").strip()
+    if sdt:
+        return ("dt", pid, sdt) if pid else None
     uid = (row.get("PET_SeriesInstanceUID") or "").strip()
-    return uid or None
+    return ("uid", uid) if uid else None
 
 
 # ---------------------------------------------------------------------------
@@ -597,20 +606,24 @@ def convert(exam_dirs, out_dir, start_id="0001", log_fn=print, progress_fn=None,
         log_fn(f"Creating new database → {out_dir}")
 
     # Existing patients / exams
-    patients = {}
+    patients = {}      # patient key -> PID
+    known_exams = {}   # exam key (PID + PET scan date-time) -> exam ID
     used_ids = set()
     max_pid = 0
     width = len(str(start_id).strip()) or 4
     for r in rows:
         pid = (r.get("PID") or "").strip()
-        used_ids.add((r.get("ID") or "").strip())
+        exam_id = (r.get("ID") or "").strip()
+        used_ids.add(exam_id)
         if pid.isdigit():
             max_pid = max(max_pid, int(pid))
             width = max(width, len(pid))
         k = _patient_key(r)
         if k and pid and k not in patients:
             patients[k] = pid
-    known_exams = {k for k in (_exam_key(r) for r in rows) if k}
+        ek = _exam_key(pid, r)
+        if ek and ek not in known_exams:
+            known_exams[ek] = exam_id
     if rows:
         next_pid = max_pid + 1
     else:
@@ -652,9 +665,21 @@ def convert(exam_dirs, out_dir, start_id="0001", log_fn=print, progress_fn=None,
             flatten_header(ct_ds, "CT", row)
             flatten_header(pet_ds, "PET", row)
 
-            ek = _exam_key(row)
+            # Scan datetime: earliest PET slice acquisition, else PET series datetime
+            scan_dt = pet_earliest
+            if scan_dt is None or scan_dt.year <= 1900:
+                scan_dt = _parse_da_tm(row.get("PET_SeriesDate", ""), row.get("PET_SeriesTime", "")) or scan_dt
+            row["PET_ScanDateTime"] = scan_dt.strftime("%Y-%m-%d %H:%M:%S") if scan_dt else ""
+
+            # Same patient + same PET scan date-time already in metadata.csv
+            # → same exam: skip, so no new exam sub-folder is created.
+            pkey = _patient_key(row)
+            pid = patients.get(pkey) if pkey else None
+            ek = _exam_key(pid, row)
             if ek and ek in known_exams:
-                log_fn("  [SKIP] already in database (same PET SeriesInstanceUID)")
+                why = ("same patient and PET scan date-time" if ek[0] == "dt"
+                       else "same PET SeriesInstanceUID")
+                log_fn(f"  [SKIP] already in database as {known_exams[ek]} ({why})")
                 stats["skipped"] += 1
                 continue
 
@@ -665,16 +690,8 @@ def convert(exam_dirs, out_dir, start_id="0001", log_fn=print, progress_fn=None,
             pname = row.get("PET_PatientName") or row.get("CT_PatientName") or ""
             row["PatientName"] = " ".join(pname.replace("^", " ").split())
 
-            # Scan datetime: earliest PET slice acquisition, else PET series datetime
-            scan_dt = pet_earliest
-            if scan_dt is None or scan_dt.year <= 1900:
-                scan_dt = _parse_da_tm(row.get("PET_SeriesDate", ""), row.get("PET_SeriesTime", "")) or scan_dt
-            row["PET_ScanDateTime"] = scan_dt.strftime("%Y-%m-%d %H:%M:%S") if scan_dt else ""
-
             # ---- IDs ----
-            pkey = _patient_key(row)
-            if pkey and pkey in patients:
-                pid = patients[pkey]
+            if pid:
                 log_fn(f"  patient already in database → PID {pid}")
             else:
                 pid = str(next_pid).zfill(width)
@@ -738,8 +755,9 @@ def convert(exam_dirs, out_dir, start_id="0001", log_fn=print, progress_fn=None,
             })
             rows.append(row)
             used_ids.add(exam_id)
+            ek = _exam_key(pid, row)
             if ek:
-                known_exams.add(ek)
+                known_exams[ek] = exam_id
             header = save_metadata(out_dir, rows, header)
             log_fn(f"  ✓ {exam_id}")
             stats["ok"] += 1
@@ -814,7 +832,7 @@ def run_gui():
     class App(tk.Tk):
         def __init__(self):
             super().__init__()
-            self.title("DICOM PET/CT Folder → NIfTI Database")
+            self.title("AnonyPET — DICOM PET/CT Folder → NIfTI Database")
             self._scale = self._detect_scale()
             self._apply_scale()
             self.minsize(int(620 * self._scale), int(560 * self._scale))
@@ -1096,7 +1114,7 @@ def main(argv=None):
         print("dcm2niix:", find_dcm2niix())
         print("missing:", ", ".join(miss) if miss else "none")
         return 1 if miss else 0
-    ap = argparse.ArgumentParser(description="DICOM PET/CT folder → NIfTI database")
+    ap = argparse.ArgumentParser(description="AnonyPET — DICOM PET/CT folder → NIfTI database")
     ap.add_argument("mode", choices=["batch", "single"],
                     help="batch: input holds many DICOM folders; single: input is one DICOM folder")
     ap.add_argument("input")

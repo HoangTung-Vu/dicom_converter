@@ -18,12 +18,12 @@ Output layout ("database")
     <output>/
         metadata.csv
         0001/                          integer patient ID (PID)
-            202611100482137/           {PET acquisition date YYYYMMDD}{7 random digits}
-                0001_202611100482137_CT.nii.gz
-                0001_202611100482137_PET.nii.gz
-                0001_202611100482137_SUV.nii.gz
+            25082485/                  int(PET acquisition date YYYYMMDD) + random 7-digit int
+                0001_25082485_CT.nii.gz        e.g. 20261110 + 4821375 = 25082485 (a sum, so the
+                0001_25082485_PET.nii.gz       folder name does not reveal the scan date)
+                0001_25082485_SUV.nii.gz
 
-The exam ID is "{PID}_{date}{rand}", e.g. 0001_202611100482137.
+The exam ID is "{PID}_{date + rand}", e.g. 0001_25082485.
 
 metadata.csv has one row per exam. Key columns come first (ID, origin
 folder, PET acquisition date/time, injected dose, patient weight, ...),
@@ -711,7 +711,9 @@ def convert(exam_dirs, out_dir, start_id="0001", log_fn=print, progress_fn=None,
 
             pid_dir = os.path.join(out_dir, pid)
             while True:
-                exam_folder = date + str(rng.randrange(10 ** RAND_DIGITS)).zfill(RAND_DIGITS)
+                # Arithmetic sum, not concatenation: int(YYYYMMDD) + random 7-digit int.
+                offset = rng.randrange(10 ** (RAND_DIGITS - 1), 10 ** RAND_DIGITS)
+                exam_folder = str(int(date) + offset).zfill(8)
                 exam_id = f"{pid}_{exam_folder}"
                 if exam_id not in used_ids and not os.path.exists(os.path.join(pid_dir, exam_folder)):
                     break
@@ -930,7 +932,7 @@ def run_gui():
             ttk.Label(
                 frm_out, foreground="gray", justify="left",
                 text="CT / PET detected from the DICOM Modality tag (folder names are ignored).\n"
-                     "Output: {ID}/{date}{rand}/{ID}_{date}{rand}_CT|PET|SUV.nii.gz + metadata.csv",
+                     "Output: {ID}/{date+rand}/{ID}_{date+rand}_CT|PET|SUV.nii.gz + metadata.csv",
             ).pack(anchor="w", padx=10, pady=(0, 6))
 
             frm_btn = ttk.Frame(self)

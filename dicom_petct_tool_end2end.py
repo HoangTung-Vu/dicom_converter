@@ -19,7 +19,6 @@ import threading
 import os
 import shutil
 import csv
-import json
 import subprocess
 import datetime
 import traceback
@@ -60,8 +59,11 @@ def sort_by_instance_number(file_list):
     return [x["f"] for x in data]
 
 
-def compute_suv(pet_raw, first_dcm_filepath):
-    """Return (suv_array, estimated_bool)."""
+def _get_suv_params(first_dcm_filepath):
+    """Extract SUV conversion parameters from first DICOM file.
+
+    Returns (weight_grams, injected_dose_decay, estimated_bool).
+    """
     estimated = False
     f = pydicom.dcmread(first_dcm_filepath)
 
@@ -86,8 +88,73 @@ def compute_suv(pet_raw, first_dcm_filepath):
         injected_dose_decay = 420_000_000 * decay
         estimated = True
 
+    return weight_grams, injected_dose_decay, estimated
+
+
+def compute_suv(pet_raw, first_dcm_filepath):
+    """Return (suv_array, estimated_bool)."""
+    weight_grams, injected_dose_decay, estimated = _get_suv_params(first_dcm_filepath)
     suv = pet_raw * weight_grams / injected_dose_decay
     return suv, estimated
+
+
+def construct_suv_dicom_folder(pet_dir, suv_dir, log_fn=print):
+    """Create a sibling SUV folder from a PET DICOM directory.
+
+    Each DICOM file in *pet_dir* is read, its pixel data is converted to SUV
+    values (float32), and saved into *suv_dir* with the same filename.
+    Returns True on success.
+    """
+    dcm_files = sorted(
+        [os.path.join(pet_dir, f) for f in os.listdir(pet_dir)
+         if f.lower().endswith(".dcm")]
+    )
+    if not dcm_files:
+        log_fn(f"    [SKIP] No .dcm files in {os.path.basename(pet_dir)}")
+        return False
+
+    dcm_files = sort_by_instance_number(dcm_files)
+    weight_grams, injected_dose_decay, estimated = _get_suv_params(dcm_files[0])
+    note = " [estimated params]" if estimated else ""
+    log_fn(f"    SUV params{note}: weight={weight_grams:.0f}g, dose_decay={injected_dose_decay:.0f}")
+
+    os.makedirs(suv_dir, exist_ok=True)
+    count = 0
+    for dcm_path in dcm_files:
+        try:
+            ds = pydicom.dcmread(dcm_path)
+            raw = ds.pixel_array.astype(np.float64)
+            # Apply RescaleSlope/Intercept if present
+            slope = float(getattr(ds, "RescaleSlope", 1))
+            intercept = float(getattr(ds, "RescaleIntercept", 0))
+            raw = raw * slope + intercept
+            suv_vals = raw * weight_grams / injected_dose_decay
+
+            # Store as float32 in a new DICOM
+            suv_f32 = suv_vals.astype(np.float32)
+            ds.BitsAllocated = 32
+            ds.BitsStored = 32
+            ds.HighBit = 31
+            ds.PixelRepresentation = 1  # signed
+            ds.SamplesPerPixel = 1
+            ds.RescaleSlope = 1.0
+            ds.RescaleIntercept = 0.0
+            ds.FloatPixelData = suv_f32.tobytes()
+            ds.PixelData = suv_f32.tobytes()
+            ds['PixelData'].VR = 'OB'
+
+            # Rename: replace PET/PT with SUV in the filename
+            orig_name = os.path.basename(dcm_path)
+            stem, ext = os.path.splitext(orig_name)
+            suv_stem = re.sub(r'PET|PT', 'SUV', stem, flags=re.IGNORECASE)
+            out_path = os.path.join(suv_dir, suv_stem + ext)
+            ds.save_as(out_path)
+            count += 1
+        except Exception as e:
+            log_fn(f"    [WARN] SUV DICOM failed for {os.path.basename(dcm_path)}: {e}")
+
+    log_fn(f"    Created {count} SUV DICOM files → {os.path.basename(suv_dir)}")
+    return count > 0
 
 
 def run_dcm2niix(src_dir, out_dir, filename_prefix):
@@ -191,12 +258,16 @@ def extract_metadata(dcm_path) -> dict[str, Any]:
         "institution_name": _g("InstitutionName"),
     }
 
-# _METADATA_FILENAME = "metadata.json"  # Removed as per request
 
 def detect_modality_from_dir(dir_path):
-    """Return 'CT', 'PT', or 'UN' by reading first DICOM's Modality tag.
-    Falls back to folder-name heuristic.
+    """Return 'CT', 'PT', 'SUV', or 'UN' by reading first DICOM's Modality tag.
+    Falls back to folder-name heuristic.  SUV folders are recognised by name.
     """
+    # SUV folders are constructed by Step 1 — detect by folder name first
+    name = os.path.basename(dir_path).upper()
+    if "SUV" in name:
+        return "SUV"
+
     for f in sorted(os.listdir(dir_path)):
         if f.lower().endswith(".dcm"):
             try:
@@ -209,7 +280,6 @@ def detect_modality_from_dir(dir_path):
             except Exception:
                 pass
             break
-    name = os.path.basename(dir_path).upper()
     if name.startswith("PET") or name.startswith("PT"):
         return "PT"
     if name.startswith("CT"):
@@ -220,8 +290,8 @@ def detect_modality_from_dir(dir_path):
 # Step 1: Preprocess & Anonymize
 # ---------------------------------------------------------------------------
 
-def step1_preprocess_and_anonymize(input_dir, mode, anonymize, start_id="0001", log_fn=print):
-    log_fn(f"\n=== Step 1: Preprocess & Anonymize (Anonymize={anonymize}) ===")
+def step1_preprocess_and_anonymize(input_dir, mode, anonymize, start_id="0001", construct_suv=False, log_fn=print):
+    log_fn(f"\n=== Step 1: Preprocess & Anonymize (Anonymize={anonymize}, SUV={construct_suv}) ===")
     input_dir_path = os.path.abspath(input_dir)
     
     if mode == "single":
@@ -371,32 +441,10 @@ def step1_preprocess_and_anonymize(input_dir, mode, anonymize, start_id="0001", 
                     os.rmdir(folder)
             except: pass
 
-    for tbase in sorted(list(target_bases_set)):
-        log_fn(f"\n[Processing metadata & anonymization for {os.path.basename(tbase)}]")
-        first_dcm = None
-        for root, _, files in os.walk(tbase):
-            for f in files:
-                if f.lower().endswith(".dcm"):
-                    first_dcm = os.path.join(root, f)
-                    break
-            if first_dcm: break
-            
-        if not first_dcm:
-            continue
-            
-        meta = extract_metadata(first_dcm)
-        meta["anonymized"] = bool(anonymize)
-        if anonymize:
-            meta["assigned_pid"] = os.path.basename(tbase)
-            
-        # Metadata generation removed as per request
-        # meta_path = os.path.join(tbase, _METADATA_FILENAME)
-        # with open(meta_path, "w", encoding="utf-8") as fh:
-        #     json.dump(meta, fh, indent=2, ensure_ascii=False, default=str)
-        # log_fn(f"  metadata.json → {meta_path}")
-        
-        if anonymize:
-            pid_str = meta["assigned_pid"]
+    if anonymize:
+        for tbase in sorted(list(target_bases_set)):
+            log_fn(f"\n[Anonymizing {os.path.basename(tbase)}]")
+            pid_str = os.path.basename(tbase)
             count = 0
             for root, _, files in os.walk(tbase):
                 for f in files:
@@ -429,6 +477,31 @@ def step1_preprocess_and_anonymize(input_dir, mode, anonymize, start_id="0001", 
                 writer.writeheader()
             writer.writerows(new_metadata_rows)
         log_fn(f"\n  CSV mapping updated (appended) → {mapping_csv}")
+
+    # --- SUV construction ---
+    if construct_suv:
+        log_fn("\n--- SUV Construction ---")
+        suv_count = 0
+        # Walk all target bases (or the input dir if nothing was moved)
+        search_roots = sorted(list(target_bases_set)) if target_bases_set else exam_dirs
+        for tbase in search_roots:
+            for root, dirs, _ in os.walk(tbase):
+                for d in sorted(dirs):
+                    dpath = os.path.join(root, d)
+                    mod = detect_modality_from_dir(dpath)
+                    if mod == "PT":
+                        # Create sibling SUV folder: replace PET/PT with SUV in name
+                        suv_name = re.sub(r'PET|PT', 'SUV', d, flags=re.IGNORECASE)
+                        if suv_name == d:
+                            suv_name = d + "_SUV"
+                        suv_path = os.path.join(root, suv_name)
+                        if os.path.exists(suv_path):
+                            log_fn(f"  [SKIP] SUV folder already exists: {suv_name}")
+                            continue
+                        log_fn(f"  Constructing SUV from {d} → {suv_name}")
+                        if construct_suv_dicom_folder(dpath, suv_path, log_fn=log_fn):
+                            suv_count += 1
+        log_fn(f"  Created {suv_count} SUV folder(s).")
 
     log_fn("\n✓ Step 1 done.")
     
@@ -469,10 +542,6 @@ def step2_convert_to_nifti(
         return
 
     os.makedirs(output_dir, exist_ok=True)
-    # Mapping copy removed as per request
-    # if os.path.exists(mapping_csv):
-    #     shutil.copy2(mapping_csv, os.path.join(output_dir, "mapping.csv"))
-    #     log_fn(f"  Copied mapping.csv to output")
 
     total = len(patient_dirs)
     log_fn(f"  Found {total} patient folder(s)")
@@ -484,13 +553,6 @@ def step2_convert_to_nifti(
         log_fn(f"\n[{idx}/{total}] {os.path.basename(pdir)}")
         try:
             pid = os.path.basename(pdir)
-            
-            # Metadata copy removed as per request
-            # meta_src = os.path.join(pdir, "metadata.json")
-            # if os.path.exists(meta_src):
-            #     out_pid_path = os.path.join(output_dir, pid)
-            #     os.makedirs(out_pid_path, exist_ok=True)
-            #     shutil.copy2(meta_src, os.path.join(out_pid_path, "metadata.json"))
                 
             for date_sub in sorted(os.listdir(pdir)):
                 date_path = os.path.join(pdir, date_sub)
@@ -505,7 +567,7 @@ def step2_convert_to_nifti(
                     if not os.path.isdir(prefix_path): continue
                     
                     modality = detect_modality_from_dir(prefix_path)
-                    if modality not in ("CT", "PT"):
+                    if modality not in ("CT", "PT", "SUV"):
                         log_fn(f"  [SKIP] {prefix_sub}: unknown modality")
                         continue
 
@@ -523,11 +585,17 @@ def step2_convert_to_nifti(
                             log_fn(f"  [WARN] {prefix_sub} conversion failed: {msg[:200]}")
                             continue
 
+                    # For PT folders without a sibling SUV folder, compute SUV on-the-fly
                     if modality == "PT":
-                        # Replace PET/PT with SUV in the safe_prefix
                         suv_safe_prefix = re.sub(r'PET|PT', 'SUV', safe_prefix, flags=re.IGNORECASE)
                         if suv_safe_prefix == safe_prefix:
                             suv_safe_prefix = safe_prefix + "_SUV"
+                        # Check if a SUV sibling folder exists (created by Step 1)
+                        suv_sibling = os.path.join(date_path, re.sub(r'PET|PT', 'SUV', prefix_sub, flags=re.IGNORECASE))
+                        if os.path.isdir(suv_sibling):
+                            # SUV folder exists, it will be converted separately
+                            continue
+                        # No SUV folder — compute SUV from NIfTI as before
                         suv_out = os.path.join(out_date_path, f"{name_prefix}_{suv_safe_prefix}.nii.gz")
                         dcms = sort_by_instance_number([
                             os.path.join(prefix_path, f) for f in os.listdir(prefix_path)
@@ -748,11 +816,19 @@ class App(tk.Tk):
         self.var_start_id = tk.StringVar(value="0001")
         self.entry_start_id = ttk.Entry(sub1, textvariable=self.var_start_id, width=10, state="disabled")
         self.entry_start_id.pack(side="left", padx=4)
+
+        self.var_construct_suv = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            frm1,
+            text="SUV Construction (tạo thư mục SUV DICOM từ PET — chuẩn hóa SUV per-slice)",
+            variable=self.var_construct_suv,
+        ).pack(anchor="w", padx=10, pady=(2, 2))
         
         ttk.Label(
             frm1,
-            text="Gom các file DICOM, phân loại theo prefix, lưu metadata, và tạo mapping.csv.\n"
-                 "Files sẽ được gom vào cấu trúc: {PatientName_or_ID}/{StudyDate}/{Prefix}/",
+            text="Gom các file DICOM, phân loại theo prefix, và tạo mapping.csv (nếu Anonymize).\n"
+                 "Files sẽ được gom vào cấu trúc: {PatientName_or_ID}/{StudyDate}/{Prefix}/\n"
+                 "Nếu bật SUV Construction: mỗi folder PET/PT sẽ có folder SUV tương ứng.",
             foreground="gray", justify="left",
         ).pack(anchor="w", padx=10, pady=(6, 2))
         
@@ -951,7 +1027,10 @@ class App(tk.Tk):
                 start_id = "0001"
                 
             res = step1_preprocess_and_anonymize(
-                d, self.var_mode.get(), self.var_anon.get(), start_id=start_id, log_fn=self._log_async
+                d, self.var_mode.get(), self.var_anon.get(),
+                start_id=start_id,
+                construct_suv=self.var_construct_suv.get(),
+                log_fn=self._log_async,
             )
             if res and self.var_mode.get() == "single":
                 self.after(0, lambda r=res: self.var_input.set(r))

@@ -109,6 +109,7 @@ jobs:
           Comment=Convert DICOM PET/CT folders to a NIfTI database
           Exec=/usr/bin/${APP}
           Icon=applications-science
+          StartupWMClass=Anonypet
           Terminal=false
           Type=Application
           Categories=Science;MedicalSoftware;

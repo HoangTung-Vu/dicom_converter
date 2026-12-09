@@ -4,14 +4,19 @@ AnonyPET — DICOM PET/CT folder → NIfTI database converter.
 
 Input layout
 ------------
-    <DICOM folder>/            e.g. DICOM_P26235346
-        <any>/  *.dcm          series folders, any names, any depth
-
-Series are identified by the DICOM Modality tag, not by folder name:
+Any. Folder names and folder structure are not trusted: the header of every
+file under the input folder (any depth) is read and
+  * files are grouped into series by SeriesInstanceUID + Modality, so series
+    may be mixed in one folder or split over several folders;
+  * PET series (Modality PT) are grouped into exams by PatientID +
+    StudyInstanceUID; each exam takes the attenuation-corrected PET series
+    with the most files;
+  * the CT (Modality CT) of an exam is taken from the same study, else from
+    the same PatientID with the closest date; localizers are skipped, then the
+    most files wins. Other series are ignored.
+A series that is not alone in its folder is hard-linked (or copied) into a
+temporary folder of its own before dcm2niix converts it.
 Modality CT → *_CT.nii.gz, Modality PT → *_PET.nii.gz (+ *_SUV.nii.gz).
-If several series share a modality, CT skips localizers and takes the one
-with the most files; PET prefers attenuation-corrected, then most files.
-The CT must have the same PatientID as the PET. Other series are ignored.
 
 Output layout ("database")
 --------------------------
@@ -32,8 +37,8 @@ first PET slice, prefixed with CT_ / PET_ (sequences are flattened).
 
 Modes
 -----
-  batch  : input is a directory containing many DICOM folders.
-  single : input is one DICOM folder.
+  batch  : input is a directory holding many exams (Origin column relative to it).
+  single : input is one DICOM folder (Origin column = its name).
 Both write into the chosen output folder: if it already has metadata.csv,
 new exams are appended to it (a patient already present, matched on DICOM
 PatientID, keeps the same PID); otherwise a new database is created.
@@ -126,17 +131,6 @@ _PIXEL_DATA_TAGS = {0x7FE00010, 0x7FE00008, 0x7FE00009}
 # DICOM helpers (header only — pixel data is handled by dcm2niix)
 # ---------------------------------------------------------------------------
 
-def _series_files(series_dir):
-    """All regular files in a series folder (DICOM files may lack .dcm)."""
-    out = []
-    for f in sorted(os.listdir(series_dir)):
-        p = os.path.join(series_dir, f)
-        if f.startswith(".") or f.upper() == "DICOMDIR" or not os.path.isfile(p):
-            continue
-        out.append(p)
-    return out
-
-
 def _read_header(path, tags=None):
     try:
         return pydicom.dcmread(
@@ -147,137 +141,194 @@ def _read_header(path, tags=None):
 
 
 _MODALITY_ALIASES = {"CT": "CT", "PT": "PT", "PET": "PT"}
-_SAMPLE_FILES = 15
+
+# Files that are certainly not DICOM (DICOM files often have no extension).
+_NON_DICOM_EXT = (
+    ".nii", ".nii.gz", ".gz", ".zip", ".rar", ".7z", ".csv", ".tsv", ".txt",
+    ".json", ".xml", ".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff",
+    ".pdf", ".htm", ".html", ".exe", ".dll", ".ini", ".log", ".md", ".py",
+    ".doc", ".docx", ".xls", ".xlsx",
+)
+
+_SCAN_TAGS = [
+    "PatientID", "StudyInstanceUID", "SeriesInstanceUID", "Modality",
+    "ImageType", "CorrectedImage", "InstanceNumber",
+    "AcquisitionDate", "AcquisitionTime", "SeriesDate", "SeriesTime",
+]
 
 
-def _sample(files, n=_SAMPLE_FILES):
-    if len(files) <= n:
-        return files
-    step = (len(files) - 1) / (n - 1)
-    return [files[round(i * step)] for i in range(n)]
+def _walk_files(root):
+    """Every candidate DICOM file under *root*, any depth, sorted."""
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for f in sorted(files):
+            low = f.lower()
+            if f.startswith(".") or f.upper() == "DICOMDIR" or low.endswith(_NON_DICOM_EXT):
+                continue
+            yield os.path.join(dirpath, f)
 
 
-def _probe_series(series_dir):
-    """Classify a folder from the DICOM tags of a sample of its files.
+def scan_dicom(root, log_fn=print, progress_fn=None, cancel_event=None):
+    """Read the header of every file under *root* and group the files into
+    series by SeriesInstanceUID + Modality — folder layout is ignored, so
+    series may be mixed in one folder or split over several folders.
 
-    Returns a dict (modality, n_files, mixed, localizer, attn_corrected)
-    or None if the folder holds no readable DICOM.
+    Returns (series, dir_counts):
+      series     : list of dicts (modality, patient_id, study_uid, files sorted
+                   by InstanceNumber, n_files, dirs, localizer, attn, earliest, when)
+      dir_counts : folder → number of DICOM files in it (all series)
     """
-    files = _series_files(series_dir)
-    if not files:
-        return None
-    votes = {}
-    localizer = attn = False
-    patient_id = study_uid = ""
-    for f in _sample(files):
-        ds = _read_header(f, ["Modality", "ImageType", "CorrectedImage",
-                                "PatientID", "StudyInstanceUID"])
+    files = list(_walk_files(root))
+    total = len(files)
+    log_fn(f"Scanning {total} file(s) under {root} …")
+    groups = {}
+    dir_counts = {}
+    for i, f in enumerate(files, 1):
+        if cancel_event is not None and i % 200 == 0 and cancel_event.is_set():
+            return None, None
+        if progress_fn and (i % 200 == 0 or i == total):
+            progress_fn(i / total)
+        ds = _read_header(f, _SCAN_TAGS)
         if ds is None or "Modality" not in ds:
             continue
-        m = str(ds.Modality).strip().upper()
-        votes[m] = votes.get(m, 0) + 1
-        itype = [str(v).upper() for v in (getattr(ds, "ImageType", None) or [])]
-        if "LOCALIZER" in itype:
-            localizer = True
-        corr = getattr(ds, "CorrectedImage", None) or []
-        if isinstance(corr, str):
-            corr = [corr]
-        if any("ATTN" in str(v).upper() for v in corr):
-            attn = True
-        if not patient_id:
-            patient_id = str(getattr(ds, "PatientID", "") or "").strip()
-        if not study_uid:
-            study_uid = str(getattr(ds, "StudyInstanceUID", "") or "").strip()
-    if not votes:
-        return None
-    modality = max(votes, key=votes.get)
-    return {
-        "modality": _MODALITY_ALIASES.get(modality, modality),
-        "n_files": len(files),
-        "mixed": len(votes) > 1,
-        "localizer": localizer,
-        "attn": attn,
-        "patient_id": patient_id,
-        "study_uid": study_uid,
-    }
-
-
-def _scan_series(series_dir):
-    """Return (first_file_by_InstanceNumber, n_files, earliest (AcqDate, AcqTime))."""
-    files = _series_files(series_dir)
-    entries = []
-    earliest = None
-    for f in files:
-        ds = _read_header(f, ["InstanceNumber", "AcquisitionDate", "AcquisitionTime", "SOPClassUID"])
-        if ds is None:
+        mod = str(ds.Modality or "").strip().upper()
+        if not mod:
             continue
+        mod = _MODALITY_ALIASES.get(mod, mod)
+        d = os.path.dirname(f)
+        dir_counts[d] = dir_counts.get(d, 0) + 1
+        uid = str(getattr(ds, "SeriesInstanceUID", "") or "").strip()
+        key = (uid or "dir:" + d, mod)
+        s = groups.get(key)
+        if s is None:
+            s = groups[key] = {
+                "modality": mod,
+                "patient_id": str(getattr(ds, "PatientID", "") or "").strip(),
+                "study_uid": str(getattr(ds, "StudyInstanceUID", "") or "").strip(),
+                "entries": [], "dirs": set(), "localizer": False, "attn": False,
+                "earliest": None,
+                "series_dt": _parse_da_tm(getattr(ds, "SeriesDate", ""),
+                                          getattr(ds, "SeriesTime", "")),
+            }
         try:
             n = int(ds.InstanceNumber)
         except Exception:
             n = 10 ** 9
-        entries.append((n, f))
+        s["entries"].append((n, f))
+        s["dirs"].add(d)
+        itype = [str(v).upper() for v in (getattr(ds, "ImageType", None) or [])]
+        if "LOCALIZER" in itype:
+            s["localizer"] = True
+        corr = getattr(ds, "CorrectedImage", None) or []
+        if isinstance(corr, str):
+            corr = [corr]
+        if any("ATTN" in str(v).upper() for v in corr):
+            s["attn"] = True
         acq = _parse_da_tm(getattr(ds, "AcquisitionDate", ""), getattr(ds, "AcquisitionTime", ""))
-        if acq is not None and (earliest is None or acq < earliest):
-            earliest = acq
-    if not entries:
-        return None, 0, None
-    entries.sort()
-    return entries[0][1], len(entries), earliest
+        if acq is not None and (s["earliest"] is None or acq < s["earliest"]):
+            s["earliest"] = acq
 
-
-def find_ct_pet(exam_dir, log_fn=print):
-    """Locate the CT and PET series folders inside one DICOM folder.
-
-    Folder names are not trusted: every folder under *exam_dir* (any depth,
-    including *exam_dir* itself) that holds DICOM files is classified by its
-    Modality tag (CT / PT). When several series share a modality:
-      CT  : localizer/scout series are skipped, then the most files wins;
-      PET : attenuation-corrected (CorrectedImage contains ATTN) first,
-            then the most files.
-    Returns (ct_dir, pet_dir, ignored) where *ignored* lists the other
-    series folders (relative paths) with their modality.
-    """
     series = []
-    for root, dirs, _files in os.walk(exam_dir):
-        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
-        info = _probe_series(root)
-        if info is None:
-            continue
-        info["path"] = root
-        info["rel"] = os.path.relpath(root, exam_dir)
-        series.append(info)
-        if info["mixed"]:
-            log_fn(f"  [WARN] {info['rel']}: files with different Modality in one folder; "
-                   f"treated as {info['modality']}")
+    for s in groups.values():
+        s["entries"].sort()
+        s["files"] = [f for _, f in s.pop("entries")]
+        s["n_files"] = len(s["files"])
+        common = os.path.commonpath(sorted(s["dirs"]))
+        s["rel"] = os.path.relpath(common, root).replace(os.sep, "/")
+        when = s["earliest"]
+        if when is None or when.year <= 1900:
+            when = s["series_dt"] or when
+        s["when"] = when
+        series.append(s)
+    series.sort(key=lambda s: (s["rel"], s["modality"], s["files"][0]))
+    n_by_mod = {}
+    for s in series:
+        n_by_mod[s["modality"]] = n_by_mod.get(s["modality"], 0) + 1
+    log_fn(f"  {sum(dir_counts.values())} DICOM file(s), {len(series)} series ("
+           + ", ".join(f"{m}: {n}" for m, n in sorted(n_by_mod.items())) + ")")
+    return series, dir_counts
 
-    def pick(modality, rank):
-        cands = [s for s in series if s["modality"] == modality]
-        return max(cands, key=rank) if cands else None
 
-    pet = pick("PT", lambda s: (s["attn"], s["n_files"]))
-    ct_rank = lambda s: (not s["localizer"], s["n_files"])
-    ct = None
-    if pet is not None:
-        # CT must belong to the same patient as the PET; prefer the same study.
-        same_study = [s for s in series if s["modality"] == "CT" and pet["study_uid"]
-                      and s["study_uid"] == pet["study_uid"]]
-        same_patient = [s for s in series if s["modality"] == "CT"
-                        and s["patient_id"] == pet["patient_id"]]
-        cands = same_study or same_patient
-        if cands:
-            ct = max(cands, key=ct_rank)
-        elif pick("CT", ct_rank) is not None:
-            log_fn("  [WARN] CT series found, but none has the same PatientID as the PET")
-    else:
-        ct = pick("CT", ct_rank)
+def group_exams(series, root, mode, log_fn=print):
+    """Pair PET and CT series into exams, from DICOM tags only.
 
-    for s, label in ((ct, "CT"), (pet, "PET")):
-        if s is not None:
-            log_fn(f"  {label} series: {s['rel']} (Modality={s['modality']}, {s['n_files']} files)")
+    An exam = the PET series of one patient (PatientID) in one study
+    (StudyInstanceUID). Several PET series in a study → attenuation-corrected
+    (CorrectedImage contains ATTN) first, then the most files.
+    CT: same study as the PET if there is one, else the same PatientID with
+    the acquisition date closest to the PET; localizer/scout series are
+    skipped, then the most files wins.
+    Returns a list of dicts {pet, ct, origin}, ct may be None.
+    """
+    pets = [s for s in series if s["modality"] == "PT"]
+    cts = [s for s in series if s["modality"] == "CT"]
+    by_study = {}
+    for p in pets:
+        key = (p["patient_id"], p["study_uid"] or "dir:" + p["rel"])
+        by_study.setdefault(key, []).append(p)
 
-    chosen = {id(s) for s in (ct, pet) if s is not None}
-    ignored = [f"{s['rel']} ({s['modality']})" for s in series if id(s) not in chosen]
-    return (ct["path"] if ct else None), (pet["path"] if pet else None), ignored
+    base = root if mode == "batch" else os.path.dirname(root)
+    exams = []
+    used = set()
+    for plist in by_study.values():
+        pet = max(plist, key=lambda s: (s["attn"], s["n_files"]))
+        same_study = [c for c in cts if pet["study_uid"] and c["study_uid"] == pet["study_uid"]]
+        if same_study:
+            ct = max(same_study, key=lambda s: (not s["localizer"], s["n_files"]))
+        else:
+            same_patient = [c for c in cts if c["patient_id"] == pet["patient_id"]]
+
+            def gap(c):
+                if c["when"] is None or pet["when"] is None:
+                    return float("inf")
+                return abs((c["when"].date() - pet["when"].date()).days)
+
+            ct = (max(same_patient, key=lambda s: (not s["localizer"], -gap(s), s["n_files"]))
+                  if same_patient else None)
+        dirs = set(pet["dirs"]) | (ct["dirs"] if ct else set())
+        rel = os.path.relpath(os.path.commonpath(sorted(dirs)), base)
+        origin = os.path.basename(root) if rel == "." else rel.replace(os.sep, "/")
+        exams.append({"pet": pet, "ct": ct, "origin": origin})
+        used.update(id(s) for s in plist)
+        if ct:
+            used.add(id(ct))
+    exams.sort(key=lambda e: (e["origin"], e["pet"]["when"] or datetime.datetime.min))
+
+    unused = [s for s in series if id(s) not in used]
+    if unused:
+        log_fn(f"  {len(unused)} series not used in any PET/CT exam:")
+        for s in unused[:30]:
+            log_fn(f"    {s['rel']} ({s['modality']}, {s['n_files']} files)")
+        if len(unused) > 30:
+            log_fn(f"    … and {len(unused) - 30} more")
+    log_fn(f"  {len(exams)} PET exam(s) found")
+    return exams
+
+
+def _link_or_copy(src, dst):
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
+
+
+def series_source_dir(s, dir_counts, tmp_root):
+    """Folder to hand to dcm2niix for series *s*.
+
+    If the series is exactly the DICOM content of one folder, that folder is
+    used as is. Otherwise (files mixed with other series, or spread over
+    several folders) the series' files are hard-linked — or copied when that
+    is not possible — into a new folder under *tmp_root*.
+    Returns (folder, regrouped).
+    """
+    if len(s["dirs"]) == 1:
+        d = next(iter(s["dirs"]))
+        if dir_counts.get(d) == s["n_files"]:
+            return d, False
+    dst = tempfile.mkdtemp(prefix="series_", dir=tmp_root)
+    for i, f in enumerate(s["files"]):
+        _link_or_copy(f, os.path.join(dst, f"{i:06d}_{os.path.basename(f)}"))
+    return dst, True
 
 
 def _value_to_str(value):
@@ -584,19 +635,16 @@ def _exam_key(pid, row):
 # Main conversion
 # ---------------------------------------------------------------------------
 
-def list_exam_dirs(input_dir, mode):
-    input_dir = os.path.abspath(input_dir)
-    if mode == "single":
-        return [input_dir]
-    return [
-        os.path.join(input_dir, d) for d in sorted(os.listdir(input_dir))
-        if os.path.isdir(os.path.join(input_dir, d)) and not d.startswith(".")
-    ]
+_SCAN_SHARE = 20.0   # % of the progress bar used by the file scan
 
 
-def convert(exam_dirs, out_dir, start_id="0001", log_fn=print, progress_fn=None,
+def convert(input_dir, mode, out_dir, start_id="0001", log_fn=print, progress_fn=None,
             cancel_event=None):
-    """Convert DICOM folders into the database at *out_dir* (created or appended)."""
+    """Convert all PET/CT exams found under *input_dir* into the database at
+    *out_dir* (created or appended). Exams are found from DICOM tags, whatever
+    the folder layout; *mode* only sets how the Origin column is written
+    (batch: relative to *input_dir*; single: relative to its parent)."""
+    input_dir = os.path.abspath(input_dir)
     out_dir = os.path.abspath(out_dir)
     os.makedirs(out_dir, exist_ok=True)
     rows, header = load_metadata(out_dir)
@@ -634,30 +682,38 @@ def convert(exam_dirs, out_dir, start_id="0001", log_fn=print, progress_fn=None,
 
     rng = random.SystemRandom()
     stats = {"ok": 0, "skipped": 0, "failed": 0}
-    total = len(exam_dirs)
 
-    for idx, exam_dir in enumerate(exam_dirs, 1):
+    scan_progress = (lambda f: progress_fn(f * _SCAN_SHARE)) if progress_fn else None
+    series, dir_counts = scan_dicom(input_dir, log_fn, scan_progress, cancel_event)
+    if series is None:
+        log_fn("\nCancelled.")
+        return stats
+    exams = group_exams(series, input_dir, mode, log_fn)
+    total = len(exams)
+    if not exams:
+        log_fn("  [SKIP] no PET series (Modality PT) found")
+        if progress_fn:
+            progress_fn(100)
+
+    for idx, exam in enumerate(exams, 1):
         if cancel_event is not None and cancel_event.is_set():
             log_fn("\nCancelled.")
             break
-        origin = os.path.basename(os.path.normpath(exam_dir))
+        origin = exam["origin"]
+        pet_s, ct_s = exam["pet"], exam["ct"]
         log_fn(f"\n[{idx}/{total}] {origin}")
         staging = None
+        src_tmp = None
         try:
-            ct_dir, pet_dir, ignored = find_ct_pet(exam_dir, log_fn)
-            if ignored:
-                log_fn(f"  ignoring series folder(s): {', '.join(ignored)}")
-            if not ct_dir or not pet_dir:
-                log_fn(f"  [SKIP] CT found: {bool(ct_dir)}, PET found: {bool(pet_dir)}")
+            log_fn(f"  PET series: {pet_s['rel']} ({pet_s['n_files']} files)")
+            if ct_s is None:
+                log_fn("  [SKIP] no CT series of the same patient")
                 stats["skipped"] += 1
                 continue
+            log_fn(f"  CT series:  {ct_s['rel']} ({ct_s['n_files']} files)")
 
-            ct_first, ct_n, _ = _scan_series(ct_dir)
-            pet_first, pet_n, pet_earliest = _scan_series(pet_dir)
-            if not ct_first or not pet_first:
-                log_fn("  [SKIP] no readable DICOM in CT or PET folder")
-                stats["skipped"] += 1
-                continue
+            ct_first, ct_n = ct_s["files"][0], ct_s["n_files"]
+            pet_first, pet_n, pet_earliest = pet_s["files"][0], pet_s["n_files"], pet_s["earliest"]
 
             ct_ds = _read_header(ct_first)
             pet_ds = _read_header(pet_first)
@@ -720,6 +776,13 @@ def convert(exam_dirs, out_dir, start_id="0001", log_fn=print, progress_fn=None,
 
             # ---- Convert into a staging folder, then move into place ----
             staging = tempfile.mkdtemp(prefix=".staging_", dir=out_dir)
+            src_tmp = tempfile.mkdtemp(prefix=".series_", dir=out_dir)
+            ct_dir, ct_regroup = series_source_dir(ct_s, dir_counts, src_tmp)
+            pet_dir, pet_regroup = series_source_dir(pet_s, dir_counts, src_tmp)
+            for label, flag in (("CT", ct_regroup), ("PET", pet_regroup)):
+                if flag:
+                    log_fn(f"  {label} files are mixed with other series / spread over folders "
+                           f"→ regrouped by SeriesInstanceUID")
             ct_name = f"{exam_id}_CT.nii.gz"
             pet_name = f"{exam_id}_PET.nii.gz"
             suv_name = f"{exam_id}_SUV.nii.gz"
@@ -768,10 +831,11 @@ def convert(exam_dirs, out_dir, start_id="0001", log_fn=print, progress_fn=None,
             log_fn(f"  [ERROR] {e}")
             log_fn(traceback.format_exc(limit=3))
         finally:
-            if staging and os.path.isdir(staging):
-                shutil.rmtree(staging, ignore_errors=True)
+            for d in (staging, src_tmp):
+                if d and os.path.isdir(d):
+                    shutil.rmtree(d, ignore_errors=True)
             if progress_fn:
-                progress_fn(idx / total * 100 if total else 100)
+                progress_fn(_SCAN_SHARE + idx / total * (100 - _SCAN_SHARE))
 
     log_fn(
         f"\nDone: {stats['ok']} converted, {stats['skipped']} skipped, "
@@ -833,8 +897,9 @@ def run_gui():
 
     class App(tk.Tk):
         def __init__(self):
-            super().__init__()
-            self.title("AnonyPET — DICOM PET/CT Folder → NIfTI Database")
+            # className → WM_CLASS: the name shown in the dock / taskbar / Alt-Tab
+            super().__init__(className="AnonyPET")
+            self.title("AnonyPET — DICOM PET/CT → NIfTI Database")
             self._scale = self._detect_scale()
             self._apply_scale()
             self.minsize(int(620 * self._scale), int(560 * self._scale))
@@ -889,16 +954,24 @@ def run_gui():
         # ---- layout ----
         def _build(self):
             pad = {"padx": 8, "pady": 4}
+            hdr = ttk.Frame(self)
+            hdr.pack(fill="x", padx=10, pady=(8, 2))
+            base = tkfont.nametofont("TkDefaultFont").actual()
+            ttk.Label(hdr, text="AnonyPET",
+                      font=(base["family"], int(abs(base["size"]) * 1.7), "bold")).pack(side="left")
+            ttk.Label(hdr, text="DICOM PET/CT → anonymized NIfTI database",
+                      foreground="gray").pack(side="left", padx=(10, 0), pady=(4, 0))
+
             frm_mode = ttk.LabelFrame(self, text="Input")
             frm_mode.pack(fill="x", **pad)
             self.var_mode = tk.StringVar(value="batch")
             ttk.Radiobutton(
                 frm_mode, variable=self.var_mode, value="batch", command=self._on_mode,
-                text="Directory of DICOM folders → new output database",
+                text="Directory of DICOM data (many exams, any folder layout)",
             ).pack(anchor="w", padx=10, pady=(6, 2))
             ttk.Radiobutton(
                 frm_mode, variable=self.var_mode, value="single", command=self._on_mode,
-                text="Single DICOM folder → append to an existing database (or start a new one)",
+                text="Single DICOM folder (one exam, any folder layout)",
             ).pack(anchor="w", padx=10, pady=(2, 4))
 
             row = ttk.Frame(frm_mode)
@@ -931,8 +1004,11 @@ def run_gui():
             self.lbl_db.pack(anchor="w", padx=10, pady=(2, 2))
             ttk.Label(
                 frm_out, foreground="gray", justify="left",
-                text="CT / PET detected from the DICOM Modality tag (folder names are ignored).\n"
-                     "Output: {ID}/{date+rand}/{ID}_{date+rand}_CT|PET|SUV.nii.gz + metadata.csv",
+                text="Every file is read: series are grouped by SeriesInstanceUID + Modality (CT / PT)\n"
+                     "and exams by PatientID + StudyInstanceUID — folder names / layout are ignored.\n"
+                     "Output: {PID}/{N}/{PID}_{N}_CT|PET|SUV.nii.gz + metadata.csv\n"
+                     "    N = YYYYMMDD + random 7-digit number (sum, hides the scan date)\n"
+                     "Same patient + same PET scan date-time already in metadata.csv → skipped.",
             ).pack(anchor="w", padx=10, pady=(0, 6))
 
             frm_btn = ttk.Frame(self)
@@ -978,7 +1054,7 @@ def run_gui():
                     n = len(load_metadata(out)[0])
                 except Exception:
                     n = "?"
-                self.lbl_db.config(text=f"metadata.csv found ({n} exams) → new data will be APPENDED")
+                self.lbl_db.config(text=f"metadata.csv found ({n} exams) → new exams will be APPENDED")
                 self.ent_start.config(state="disabled")
             else:
                 self.lbl_db.config(text="No metadata.csv → a NEW database will be created")
@@ -991,7 +1067,7 @@ def run_gui():
             return d or ""
 
         def _browse_input(self):
-            title = ("Select directory containing DICOM folders" if self.var_mode.get() == "batch"
+            title = ("Select directory containing DICOM data" if self.var_mode.get() == "batch"
                      else "Select one DICOM folder (with CT and PET series)")
             d = self._ask_dir(title, self.var_input.get().strip())
             if d:
@@ -1030,7 +1106,7 @@ def run_gui():
                 if not messagebox.askyesno(
                         "Existing database",
                         "The output folder already contains metadata.csv.\n\n"
-                        "Append these DICOM folders to that database?"):
+                        "Append the exams found to that database?"):
                     return
             elif not has_db and os.path.isdir(out) and os.listdir(out):
                 if not messagebox.askyesno(
@@ -1038,16 +1114,6 @@ def run_gui():
                         "The output folder is not empty and has no metadata.csv.\n\n"
                         "Create a new database inside it anyway?"):
                     return
-            if mode == "single":
-                ct, pet, _ = find_ct_pet(inp, log_fn=lambda m: None)
-                if not ct or not pet:
-                    messagebox.showerror(
-                        "Not a DICOM folder",
-                        "Could not find both a CT and a PET series (Modality CT / PT) in the selected folder.\n"
-                        "To convert a directory of DICOM folders, choose the first option.")
-                    return
-
-            exam_dirs = list_exam_dirs(inp, mode)
             start = self.var_start.get().strip() or "0001"
             if not start.isdigit():
                 messagebox.showerror("Error", "Start ID must be an integer, e.g. 0001.")
@@ -1062,7 +1128,7 @@ def run_gui():
 
             def worker():
                 try:
-                    convert(exam_dirs, out, start_id=start,
+                    convert(inp, mode, out, start_id=start,
                             log_fn=lambda m: self.after(0, self._log, m),
                             progress_fn=lambda v: self.after(0, self._set_progress, v),
                             cancel_event=self._cancel_event)
@@ -1118,7 +1184,8 @@ def main(argv=None):
         return 1 if miss else 0
     ap = argparse.ArgumentParser(description="AnonyPET — DICOM PET/CT folder → NIfTI database")
     ap.add_argument("mode", choices=["batch", "single"],
-                    help="batch: input holds many DICOM folders; single: input is one DICOM folder")
+                    help="batch: input holds many exams; single: input is one exam "
+                         "(any folder layout in both cases)")
     ap.add_argument("input")
     ap.add_argument("output", help="database folder (appended to if it has metadata.csv)")
     ap.add_argument("--start-id", default="0001", help="first PID for a new database")
@@ -1127,7 +1194,7 @@ def main(argv=None):
     if miss:
         print("Missing dependencies: " + ", ".join(miss), file=sys.stderr)
         return 2
-    stats = convert(list_exam_dirs(args.input, args.mode), args.output, start_id=args.start_id)
+    stats = convert(args.input, args.mode, args.output, start_id=args.start_id)
     return 0 if stats["failed"] == 0 else 1
 
 

@@ -532,19 +532,86 @@ def find_dcm2niix():
     return shutil.which("dcm2niix")
 
 
+def _is_ascii(p):
+    try:
+        str(p).encode("ascii")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _short_path(p):
+    """Windows 8.3 short form of an existing path, if it is pure ASCII."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(32768)
+        n = ctypes.windll.kernel32.GetShortPathNameW(str(p), buf, len(buf))
+        if 0 < n < len(buf) and _is_ascii(buf.value):
+            return buf.value
+    except Exception:
+        pass
+    return None
+
+
+def _ascii_path(p):
+    """*p* itself if ASCII, else its ASCII 8.3 short form, else None."""
+    return p if _is_ascii(p) else _short_path(p)
+
+
+def _ascii_tmp_base(near):
+    """An existing ASCII-only folder for dcm2niix's temporary files.
+
+    dcm2niix.exe reads its command line in the ANSI code page, so any
+    non-ASCII character (e.g. Vietnamese "Dữ liệu") turns into "?" and the
+    folder becomes invalid."""
+    cands = [tempfile.gettempdir()]
+    if sys.platform == "win32":
+        if os.environ.get("PUBLIC"):
+            cands.append(os.path.join(os.environ["PUBLIC"], "AnonyPET_tmp"))
+        drive = os.path.splitdrive(os.path.abspath(near))[0]
+        if drive:
+            cands.append(drive + os.sep + "AnonyPET_tmp")
+        cands.append(os.environ.get("SystemDrive", "C:") + os.sep + "AnonyPET_tmp")
+    for c in cands:
+        try:
+            os.makedirs(c, exist_ok=True)
+        except OSError:
+            continue
+        a = _ascii_path(c)
+        if a:
+            return a
+    return None
+
+
 def run_dcm2niix(series_dir, out_nii, log_fn=print):
     """Convert one series folder to *out_nii*. Returns True on success."""
     binary = find_dcm2niix()
     if not binary:
         log_fn("  [ERROR] dcm2niix not found")
         return False
-    with tempfile.TemporaryDirectory(prefix="d2n_") as tmp:
-        cmd = [binary, "-z", "y", "-b", "n", "-d", "0", "-f", "series", "-o", tmp, series_dir]
+    base = None if _is_ascii(tempfile.gettempdir()) else _ascii_tmp_base(series_dir)
+    with tempfile.TemporaryDirectory(prefix="d2n_", dir=base) as tmp:
+        src = _ascii_path(series_dir)
+        if not src:
+            # No ASCII form (e.g. exFAT/FAT drive without 8.3 names): hand
+            # dcm2niix a copy of the series under an ASCII temp folder.
+            src = os.path.join(tmp, "in")
+            os.makedirs(src)
+            names = sorted(os.listdir(series_dir))
+            for i, f in enumerate(names):
+                p = os.path.join(series_dir, f)
+                if os.path.isfile(p):
+                    _link_or_copy(p, os.path.join(src, f"{i:06d}.dcm"))
+        out_tmp = os.path.join(tmp, "out")
+        os.makedirs(out_tmp)
+        cmd = [binary, "-z", "y", "-b", "n", "-d", "0", "-f", "series", "-o", out_tmp, src]
         kwargs = {}
         if sys.platform == "win32":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         res = subprocess.run(cmd, capture_output=True, text=True, errors="replace", **kwargs)
-        niis = [os.path.join(tmp, f) for f in os.listdir(tmp) if f.endswith(".nii.gz")]
+        niis = [os.path.join(out_tmp, f) for f in os.listdir(out_tmp) if f.endswith(".nii.gz")]
         if not niis:
             tail = (res.stdout + res.stderr).strip().splitlines()[-5:]
             log_fn("  [ERROR] dcm2niix produced no output: " + " | ".join(tail))
